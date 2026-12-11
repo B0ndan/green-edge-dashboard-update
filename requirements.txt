@@ -4,3 +4,4 @@ requests
 Pillow
 streamlit-autorefresh
 plotly
+google-auth
