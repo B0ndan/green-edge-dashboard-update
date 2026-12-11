@@ -25,6 +25,7 @@ from PIL import Image, ImageFile
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials as UserCredentials
 from streamlit.errors import StreamlitSecretNotFoundError
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -342,8 +343,8 @@ def image_bytes(path: str | Path) -> bytes | None:
 
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 DRIVE_ERRORS = (GoogleAuthError, requests.RequestException, ValueError)
-DRIVE_CONFIG_ERRORS = DRIVE_ERRORS + (KeyError,)
 DRIVE_IMAGE_ERRORS = DRIVE_ERRORS + (OSError,)
+DRIVE_FEED_ERRORS = DRIVE_ERRORS + (KeyError,)
 
 
 def drive_settings() -> dict[str, Any] | None:
@@ -357,17 +358,58 @@ def drive_session(settings: dict[str, Any]) -> AuthorizedSession:
     if "green_edge_drive_session" in st.session_state:
         return st.session_state["green_edge_drive_session"]
 
-    credentials = service_account.Credentials.from_service_account_info(
-        {
-            "client_email": settings["client_email"],
-            "private_key": settings["private_key"],
-            "token_uri": "https://oauth2.googleapis.com/token",
-        },
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
-    )
+    scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+    token_uri = "https://oauth2.googleapis.com/token"
+    if "refresh_token" in settings:
+        credentials = UserCredentials(
+            token=None,
+            refresh_token=settings["refresh_token"],
+            token_uri=token_uri,
+            client_id=settings["client_id"],
+            client_secret=settings["client_secret"],
+            scopes=scopes,
+        )
+    else:
+        credentials = service_account.Credentials.from_service_account_info(
+            {
+                "client_email": settings["client_email"],
+                "private_key": settings["private_key"],
+                "token_uri": token_uri,
+            },
+            scopes=scopes,
+        )
     session = AuthorizedSession(credentials)
     st.session_state["green_edge_drive_session"] = session
     return session
+
+
+def drive_error_message(error: Exception) -> str:
+    """Summarize failures without exposing tokens, account emails, or response bodies."""
+    if isinstance(error, GoogleAuthError):
+        oauth_details = next((arg for arg in error.args if isinstance(arg, dict)), {})
+        code = oauth_details.get("error")
+        if code == "invalid_client":
+            return "OAuth invalid_client: check the client ID and secret from gdrive-reader."
+        if code == "invalid_grant":
+            return "OAuth invalid_grant: check or renew the refresh token for that client."
+        if code == "invalid_scope":
+            return "OAuth invalid_scope: authorize gdrive-reader with drive.readonly."
+        return "Google OAuth authentication failed. Check the reader credentials and token."
+    if isinstance(error, requests.RequestException):
+        response = error.response
+        if response is None:
+            return "The request to Google Drive timed out or could not connect."
+        status = response.status_code
+        if status == 403:
+            return "Google Drive API HTTP 403: check API enablement, OAuth scope, and folder access."
+        if status == 404:
+            return "Google Drive API HTTP 404: the requested file or folder is unavailable to this account."
+        if status == 401:
+            return "Google Drive API HTTP 401: check the reader OAuth credentials."
+        return f"Google Drive API returned HTTP {status}."
+    if isinstance(error, KeyError):
+        return "Required Drive configuration or file metadata is missing."
+    return "The Google Drive configuration or API response is invalid."
 
 
 @st.cache_data(ttl=4, max_entries=16, show_spinner=False)
@@ -527,6 +569,7 @@ except ImportError:
 drive = None
 cloud_images = {}
 feed_age = None
+drive_issue = None
 if cloud_settings is None:
     data = read_feed(FEED_FILE)
     if FEED_FILE.exists():
@@ -538,15 +581,24 @@ else:
         drive = drive_session(cloud_settings)
         root_files = drive_children(cloud_settings["folder_id"], drive)
         feed_file = root_files.get("live_feed.json")
-        if feed_file:
+        if feed_file is None:
+            drive_issue = "live_feed.json was not found in the configured Google Drive folder."
+        else:
             raw = drive_media(feed_file["id"], feed_file["modifiedTime"], drive)
             value = json.loads(raw)
             if isinstance(value, dict) and value:
                 data = value
                 modified = datetime.fromisoformat(feed_file["modifiedTime"].replace("Z", "+00:00"))
                 feed_age = max(0.0, (datetime.now(timezone.utc) - modified).total_seconds())
-    except DRIVE_CONFIG_ERRORS:
-        st.warning("Unable to read the Google Drive feed. Check the folder ID and Viewer access.")
+            else:
+                drive_issue = "live_feed.json must contain a non-empty JSON object."
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        drive_issue = "Google Drive returned data that could not be decoded as JSON."
+    except DRIVE_FEED_ERRORS as error:
+        drive_issue = drive_error_message(error)
+
+    if drive_issue:
+        st.warning(drive_issue)
 
     if drive is not None:
         try:
@@ -751,6 +803,7 @@ with tab_system:
     s4.metric("JSON", "Valid" if data else "Missing / invalid")
     st.json({
         "data_source": "Google Drive" if cloud_settings is not None else "Local filesystem",
+        "drive_issue": drive_issue,
         "feed_file": "live_feed.json" if cloud_settings is not None else str(FEED_FILE),
         "image_folder": str(IMAGE_FOLDER),
         "last_archived_image": data.get("last_archived_image"),
