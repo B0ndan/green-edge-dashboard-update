@@ -2,6 +2,8 @@
 
 Expected input: live_feed.json in the working directory. Paths can be changed
 with GREEN_EDGE_FEED_FILE and GREEN_EDGE_IMAGE_FOLDER environment variables.
+When [green_edge_drive] is configured in Streamlit Secrets, the app reads
+live_feed.json and image_received/ from that private Google Drive folder.
 """
 
 from __future__ import annotations
@@ -11,13 +13,19 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from html import escape
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import requests
 import streamlit as st
-from PIL import ImageFile
+from PIL import Image, ImageFile
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2 import service_account
+from streamlit.errors import StreamlitSecretNotFoundError
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -332,6 +340,83 @@ def image_bytes(path: str | Path) -> bytes | None:
     return None
 
 
+DRIVE_API = "https://www.googleapis.com/drive/v3/files"
+DRIVE_ERRORS = (GoogleAuthError, requests.RequestException, ValueError)
+DRIVE_CONFIG_ERRORS = DRIVE_ERRORS + (KeyError,)
+DRIVE_IMAGE_ERRORS = DRIVE_ERRORS + (OSError,)
+
+
+def drive_settings() -> dict[str, Any] | None:
+    try:
+        return st.secrets.get("green_edge_drive")
+    except StreamlitSecretNotFoundError:
+        return None
+
+
+def drive_session(settings: dict[str, Any]) -> AuthorizedSession:
+    if "green_edge_drive_session" in st.session_state:
+        return st.session_state["green_edge_drive_session"]
+
+    credentials = service_account.Credentials.from_service_account_info(
+        {
+            "client_email": settings["client_email"],
+            "private_key": settings["private_key"],
+            "token_uri": "https://oauth2.googleapis.com/token",
+        },
+        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+    )
+    session = AuthorizedSession(credentials)
+    st.session_state["green_edge_drive_session"] = session
+    return session
+
+
+@st.cache_data(ttl=4, max_entries=16, show_spinner=False)
+def drive_children(folder_id: str, _session: AuthorizedSession) -> dict[str, dict]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", folder_id):
+        raise ValueError("Invalid Drive folder ID")
+
+    files = {}
+    params = {
+        "q": f"'{folder_id}' in parents and trashed = false",
+        "fields": "nextPageToken,files(id,name,modifiedTime,mimeType)",
+        "orderBy": "modifiedTime desc",
+        "pageSize": 1000,
+    }
+    while True:
+        response = _session.get(DRIVE_API, params=params, timeout=10)
+        response.raise_for_status()
+        batch = response.json()
+        for item in batch.get("files", []):
+            files.setdefault(item["name"], item)
+        token = batch.get("nextPageToken")
+        if not token:
+            return files
+        params["pageToken"] = token
+
+
+@st.cache_data(ttl=120, max_entries=128, show_spinner=False)
+def drive_media(file_id: str, modified_time: str, _session: AuthorizedSession) -> bytes:
+    # The modification time forms part of the cache key for overwritten files.
+    response = _session.get(
+        f"{DRIVE_API}/{file_id}", params={"alt": "media"}, timeout=10
+    )
+    response.raise_for_status()
+    return response.content
+
+
+def fetch_drive_image(file: dict | None, session: AuthorizedSession) -> bytes | None:
+    if file is None:
+        return None
+    try:
+        payload = drive_media(file["id"], file["modifiedTime"], session)
+        # A preview can be read while the receiver is still writing it.
+        with Image.open(BytesIO(payload)) as image:
+            image.load()
+        return payload
+    except DRIVE_IMAGE_ERRORS:
+        return None
+
+
 def parse_confidence(value: Any) -> float | None:
     try:
         if isinstance(value, str):
@@ -417,6 +502,8 @@ def normalize_history(raw: Any) -> pd.DataFrame:
     return frame
 
 
+cloud_settings = drive_settings()
+
 with st.sidebar:
     language_name = st.selectbox(t("language"), list(LANGUAGES), index=0)
     st.session_state["language"] = LANGUAGES[language_name]
@@ -424,8 +511,11 @@ with st.sidebar:
     if st.session_state["language"] == "gor":
         st.caption("⚠️ " + t("localization_note"))
     st.markdown("---")
-    st.caption(f"Feed: `{FEED_FILE}`")
-    st.caption(f"Images: `{IMAGE_FOLDER}`")
+    if cloud_settings is not None:
+        st.caption("Google Drive · live_feed.json / image_received/")
+    else:
+        st.caption(f"Feed: `{FEED_FILE}`")
+        st.caption(f"Images: `{IMAGE_FOLDER}`")
 
 try:
     from streamlit_autorefresh import st_autorefresh
@@ -434,7 +524,38 @@ try:
 except ImportError:
     st.sidebar.button("↻ Refresh")
 
-data = read_feed(FEED_FILE)
+drive = None
+cloud_images = {}
+feed_age = None
+if cloud_settings is None:
+    data = read_feed(FEED_FILE)
+    if FEED_FILE.exists():
+        feed_age = max(0.0, datetime.now(timezone.utc).timestamp() - FEED_FILE.stat().st_mtime)
+else:
+    data = {}
+    root_files = {}
+    try:
+        drive = drive_session(cloud_settings)
+        root_files = drive_children(cloud_settings["folder_id"], drive)
+        feed_file = root_files.get("live_feed.json")
+        if feed_file:
+            raw = drive_media(feed_file["id"], feed_file["modifiedTime"], drive)
+            value = json.loads(raw)
+            if isinstance(value, dict) and value:
+                data = value
+                modified = datetime.fromisoformat(feed_file["modifiedTime"].replace("Z", "+00:00"))
+                feed_age = max(0.0, (datetime.now(timezone.utc) - modified).total_seconds())
+    except DRIVE_CONFIG_ERRORS:
+        st.warning("Unable to read the Google Drive feed. Check the folder ID and Viewer access.")
+
+    if drive is not None:
+        try:
+            image_dir = root_files.get("image_received")
+            if image_dir and image_dir["mimeType"] == "application/vnd.google-apps.folder":
+                cloud_images = drive_children(image_dir["id"], drive)
+        except DRIVE_ERRORS:
+            st.warning("Unable to list images in Google Drive.")
+
 target = str(data.get("target", "Standby Status")).strip()
 confidence_raw = data.get("confidence", "0%")
 confidence_num = parse_confidence(confidence_raw)
@@ -446,9 +567,6 @@ progress = min(1.0, chunks_received / total_chunks)
 history_df = normalize_history(data.get("history", []))
 packets_df = packet_frame(data.get("packet_timestamps", []))
 
-feed_age = None
-if FEED_FILE.exists():
-    feed_age = max(0.0, datetime.now(timezone.utc).timestamp() - FEED_FILE.stat().st_mtime)
 receiver_status = t("online") if feed_age is not None and feed_age <= 15 else t("delayed") if feed_age is not None and feed_age <= 60 else t("offline")
 receiver_icon = "🟢" if feed_age is not None and feed_age <= 15 else "🟠" if feed_age is not None and feed_age <= 60 else "🔴"
 
@@ -458,7 +576,11 @@ st.markdown(
 )
 
 lower_type = event_type.casefold()
-if "primary" in lower_type:
+if not data:
+    status_class = "warning"
+    status_line = t("offline")
+    status_title = "Feed unavailable"
+elif "primary" in lower_type:
     status_class, status_line, status_title = "danger", t("active"), f"🚨 {target.replace('_', ' ').upper()} · {confidence_text}"
 elif "background" in lower_type:
     status_class, status_line, status_title = "warning", t("background"), f"🔎 {target.replace('_', ' ').upper()} · {confidence_text}"
@@ -468,7 +590,7 @@ else:
     status_class, status_line, status_title = "safe", t("secure"), t("monitoring")
 
 st.markdown(
-    f"<div class='status {status_class}'><p>{status_line}</p><h2>{status_title}</h2></div>",
+    f"<div class='status {status_class}'><p>{escape(status_line)}</p><h2>{escape(status_title)}</h2></div>",
     unsafe_allow_html=True,
 )
 
@@ -492,12 +614,21 @@ with tab_live:
     with right:
         st.subheader(f"🖼️ {t('canvas')}")
         last_archived = str(data.get("last_archived_image", ""))
-        if 0 < chunks_received < total_chunks and image_bytes(LIVE_IMAGE):
-            st.image(image_bytes(LIVE_IMAGE), caption=f"📥 {t('reconstructing')} ({chunks_received}/{total_chunks})", use_container_width=True)
-        elif last_archived and image_bytes(last_archived):
-            st.image(image_bytes(last_archived), caption=f"✅ {t('snapshot')}: {target.replace('_', ' ')}", use_container_width=True)
-        elif image_bytes(LIVE_IMAGE):
-            st.image(image_bytes(LIVE_IMAGE), caption=t("canvas"), use_container_width=True)
+        archive_name = Path(last_archived.replace("\\", "/")).name
+        if cloud_settings is None:
+            preview = image_bytes(LIVE_IMAGE)
+            snapshot = image_bytes(last_archived) if last_archived else None
+        elif drive is not None:
+            preview = fetch_drive_image(cloud_images.get(LIVE_IMAGE.name), drive)
+            snapshot = fetch_drive_image(cloud_images.get(archive_name), drive)
+        else:
+            preview = snapshot = None
+        if 0 < chunks_received < total_chunks and preview:
+            st.image(preview, caption=f"📥 {t('reconstructing')} ({chunks_received}/{total_chunks})", use_container_width=True)
+        elif snapshot:
+            st.image(snapshot, caption=f"✅ {t('snapshot')}: {archive_name}", use_container_width=True)
+        elif preview:
+            st.image(preview, caption=t("canvas"), use_container_width=True)
         else:
             st.info(t("waiting"))
 
@@ -539,7 +670,13 @@ with tab_events:
             st.info(t("no_history"))
 
     st.subheader(f"📚 {t('gallery')}")
-    archive = sorted(glob.glob(str(IMAGE_FOLDER / "reconstructed_*.jpg")), key=os.path.getmtime, reverse=True)
+    if cloud_settings is None:
+        archive = sorted(glob.glob(str(IMAGE_FOLDER / "reconstructed_*.jpg")), key=os.path.getmtime, reverse=True)
+    else:
+        archive = [
+            name for name in cloud_images
+            if name.startswith("reconstructed_") and name.lower().endswith(".jpg")
+        ]
     if archive:
         gallery_cols = st.columns(4)
         for index, path in enumerate(archive[:40]):
@@ -547,7 +684,10 @@ with tab_events:
             match = re.match(r"reconstructed_([^_]+)_([^_]+)_(.+)", filename)
             label = match.group(3).replace("_", " ").upper() if match else filename.replace("_", " ")
             stamp = f"{match.group(1)} {match.group(2)}" if match else ""
-            payload = image_bytes(path)
+            if cloud_settings is None:
+                payload = image_bytes(path)
+            else:
+                payload = fetch_drive_image(cloud_images[path], drive)
             if payload:
                 with gallery_cols[index % 4]:
                     st.image(payload, caption=f"🏷️ {label}\n{stamp}", use_container_width=True)
@@ -610,7 +750,8 @@ with tab_system:
     s3.metric(t("eta"), format_duration(eta))
     s4.metric("JSON", "Valid" if data else "Missing / invalid")
     st.json({
-        "feed_file": str(FEED_FILE),
+        "data_source": "Google Drive" if cloud_settings is not None else "Local filesystem",
+        "feed_file": "live_feed.json" if cloud_settings is not None else str(FEED_FILE),
         "image_folder": str(IMAGE_FOLDER),
         "last_archived_image": data.get("last_archived_image"),
         "event_type": event_type,
@@ -622,3 +763,4 @@ st.markdown(
     f"<div class='footer'>© {datetime.now().year} Green Edge Project · Developed by Muhammad Bondan Vitto Ramadhan · {t('footer')}<br>Wildlife photographs remain subject to their credited source licences.</div>",
     unsafe_allow_html=True,
 )
+
